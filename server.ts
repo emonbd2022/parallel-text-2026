@@ -1289,19 +1289,34 @@ apiRouter.post("/central-keys-pool-sync", async (req, res) => {
 
         const authHeader = req.headers.authorization;
         const idToken = authHeader?.startsWith('Bearer ') ? authHeader.split('Bearer ')[1] : undefined;
+        if (isForceRefresh) {
+            invalidateCentralCache();
+        }
         await syncCentralKeys(isForceRefresh, idToken);
 
         const clampedLimit = Math.min(20, Math.max(1, Number(limit) || 20));
         const clampedOffset = Math.max(0, Number(offset) || 0);
-        const excludeSet = new Set<string>(Array.isArray(excludeIds) ? excludeIds.map((x: any) => String(x)) : []);
+        const excludeSet = new Set<string>();
+        if (Array.isArray(excludeIds)) {
+            for (const rawId of excludeIds) {
+                const s = String(rawId || '').trim();
+                if (!s) continue;
+                excludeSet.add(s);
+                if (s.startsWith('central-')) {
+                    excludeSet.add(s.slice('central-'.length));
+                } else {
+                    excludeSet.add(`central-${s}`);
+                }
+            }
+        }
 
         const sortedAll = getSortedActiveCentralKeys();
-        const eligibleRemaining = sortedAll.filter(item => !excludeSet.has(item.id));
+        const eligibleRemaining = sortedAll.filter(item => !excludeSet.has(item.id) && !excludeSet.has(`central-${item.id}`));
         const page = eligibleRemaining.slice(clampedOffset, clampedOffset + clampedLimit);
 
         const poolKeys = page.map((item, index) => ({
             id: item.id,
-            label: `Central Node #${excludeSet.size + clampedOffset + index + 1}`,
+            label: `Central Node #${clampedOffset + index + 1}`,
             key: item.id.startsWith('central-') ? item.id : `central-${item.id}`,
             score: item.stat.score,
             avgLatencyMs: item.stat.avgLatencyMs,

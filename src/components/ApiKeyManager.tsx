@@ -49,7 +49,7 @@ interface Props {
   onResetUsage: (id: string) => void;
   onResetAll?: () => void;
   onShowToast?: (title: string, message: string) => void;
-  onRefreshCentralKeys?: () => void;
+  onRefreshCentralKeys?: () => Promise<void> | void;
 }
 
 export const ApiKeyManager: React.FC<Props> = ({ 
@@ -130,6 +130,7 @@ export const ApiKeyManager: React.FC<Props> = ({
     }
   });
   const [isLoadingUsage, setIsLoadingUsage] = useState(false);
+  const [isRefreshingPool, setIsRefreshingPool] = useState(false);
 
   // Derive estimated fallback if server stats are loading
   const localEstimatedLimits = calculateLocalCentralLimit(uniqueLocalKeysCount, isAdmin);
@@ -528,14 +529,23 @@ export const ApiKeyManager: React.FC<Props> = ({
               {onRefreshCentralKeys && (
                 <button
                   type="button"
-                  onClick={() => {
-                    if (onRefreshCentralKeys) onRefreshCentralKeys();
-                    loadUsageStats(true);
+                  disabled={isRefreshingPool || isLoadingUsage}
+                  onClick={async () => {
+                    if (isRefreshingPool) return;
+                    setIsRefreshingPool(true);
+                    try {
+                      await Promise.all([
+                        onRefreshCentralKeys ? Promise.resolve(onRefreshCentralKeys()) : Promise.resolve(),
+                        loadUsageStats(true)
+                      ]);
+                    } finally {
+                      setIsRefreshingPool(false);
+                    }
                   }}
-                  className="p-2 bg-purple-500/10 hover:bg-purple-500/20 border border-purple-500/20 rounded-xl text-purple-300 transition-colors shrink-0 cursor-pointer"
+                  className="p-2 bg-purple-500/10 hover:bg-purple-500/20 border border-purple-500/20 rounded-xl text-purple-300 transition-colors shrink-0 cursor-pointer disabled:opacity-60"
                   title="Refresh Central Pool & Usage"
                 >
-                  <RefreshCw className={`w-3.5 h-3.5 ${isLoadingUsage ? 'animate-spin' : ''}`} />
+                  <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingPool || isLoadingUsage ? 'animate-spin' : ''}`} />
                 </button>
               )}
             </div>

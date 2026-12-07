@@ -177,7 +177,7 @@ export default function App() {
   centralKeysRef.current = centralKeys;
   const loadedCentralKeyIdsRef = useRef<Set<string>>(new Set());
   const excludedCentralKeyIdsRef = useRef<Set<string>>(new Set());
-  const centralRefilledBaseCountRef = useRef<number>(0);
+  const pendingCentralReplacementKeyIdsRef = useRef<Set<string>>(new Set());
   const centralPoolHasMoreRef = useRef<boolean>(true);
   const isReplenishingCentralRef = useRef<boolean>(false);
 
@@ -562,13 +562,136 @@ export default function App() {
     }
   }, [user?.uid, (user as any)?.displayName, userData?.name, userData?.nickname, userData?.email, localKeysSignature]);
 
+  const mapServerPoolNodesToApiKeys = (rawKeys: any[], currentSession: string, baseIndex = 0): ApiKey[] => {
+    return rawKeys.map((k: any, idx: number) => ({
+      id: k.id || `central-${baseIndex + idx}`,
+      label: k.label || `Central Node #${baseIndex + idx + 1}`,
+      key: k.key || `central-${k.id || baseIndex + idx}`,
+      errorCount: 0,
+      usage: createEmptyUsage(currentSession),
+      serverScore: typeof k.score === 'number' ? k.score : 70,
+      serverAvgLatencyMs: typeof k.avgLatencyMs === 'number' ? k.avgLatencyMs : 0,
+      serverSuccessCount: typeof k.successCount === 'number' ? k.successCount : 0,
+      serverFailCount: typeof k.failCount === 'number' ? k.failCount : 0
+    }));
+  };
+
+  const getCentralSyncRequestMeta = async (forceTokenRefresh = false) => {
+    const isAdmin = userData?.role === 'admin' || userData?.role === 'superadmin' || ADMIN_EMAILS.includes(user?.email || '');
+    const hasExplicitAdminGrant = userData?.centralApiAccess === true || isAdmin;
+    const validLocalKeys = localKeysRef.current.map(k => k.key.trim()).filter(k => (k.startsWith('AIza') || k.startsWith('AQ.')) && k.length > 20);
+    const isEligible = isAdmin || hasExplicitAdminGrant || new Set(validLocalKeys).size >= 4;
+
+    let idToken = '';
+    try {
+      if (auth?.currentUser) idToken = await auth.currentUser.getIdToken(forceTokenRefresh);
+    } catch {}
+
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
+
+    return { isAdmin, isEligible, headers };
+  };
+
+  const drainCentralReplacements = async (): Promise<ApiKey[]> => {
+    if (isReplenishingCentralRef.current || !centralPoolHasMoreRef.current) return [];
+    isReplenishingCentralRef.current = true;
+    const pulledAll: ApiKey[] = [];
+
+    try {
+      while (pendingCentralReplacementKeyIdsRef.current.size > 0 && centralPoolHasMoreRef.current) {
+        const batchFailedIds = Array.from(pendingCentralReplacementKeyIdsRef.current).slice(0, 5);
+        batchFailedIds.forEach(fid => pendingCentralReplacementKeyIdsRef.current.delete(fid));
+
+        const currentSession = getUsageSessionId();
+        const { isAdmin, isEligible, headers } = await getCentralSyncRequestMeta(false);
+        const excludeSet = new Set<string>([
+          ...Array.from(loadedCentralKeyIdsRef.current),
+          ...centralKeysRef.current.map(k => k.id)
+        ]);
+
+        const res = await fetch('/api/central-keys-pool-sync', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            forceRefresh: false,
+            limit: batchFailedIds.length,
+            offset: 0,
+            excludeIds: Array.from(excludeSet),
+            localKeys: localKeysRef.current.map(k => k.key),
+            isAdmin,
+            hasExplicitAdminGrant: isEligible
+          })
+        });
+
+        if (!res.ok || !res.headers.get('content-type')?.includes('application/json')) {
+          break;
+        }
+
+        const data = await res.json();
+        centralPoolHasMoreRef.current = Boolean(data.hasMore);
+
+        if (!data.success || !Array.isArray(data.keys) || data.keys.length === 0) {
+          centralPoolHasMoreRef.current = false;
+          break;
+        }
+
+        const newBatch = mapServerPoolNodesToApiKeys(
+          data.keys.slice(0, batchFailedIds.length),
+          currentSession,
+          loadedCentralKeyIdsRef.current.size
+        );
+        newBatch.forEach(k => loadedCentralKeyIdsRef.current.add(k.id));
+        pulledAll.push(...newBatch);
+
+        const idsToReplace = new Set(batchFailedIds.slice(0, newBatch.length));
+
+        setCentralKeys(prev => {
+          const withoutDead = prev.filter(
+            k =>
+              k.errorCount < 2 &&
+              !excludedCentralKeyIdsRef.current.has(k.id) &&
+              !performanceStats.isKeyExcludedForSession(k.id) &&
+              !idsToReplace.has(k.id)
+          );
+          const existingIds = new Set(withoutDead.map(k => k.id));
+          const uniqueIncoming = newBatch.filter(nk => !existingIds.has(nk.id));
+          return [...withoutDead, ...uniqueIncoming].slice(0, 20);
+        });
+
+        setItems(prev => prev.map(p =>
+          p.status === 'pending'
+            ? {
+                ...p,
+                retryAfter: undefined,
+                failedKeyIds: p.failedKeyIds.filter(
+                  fid => !excludedCentralKeyIdsRef.current.has(fid) && !idsToReplace.has(fid)
+                )
+              }
+            : p
+        ));
+
+        setStatusMsg(`Replaced failed key with ${newBatch.length} new Central API key${newBatch.length === 1 ? '' : 's'}.`);
+        setTick(t => t + 1);
+      }
+      return pulledAll;
+    } catch (e) {
+      console.warn('[Central Pool Replenish] Notice:', e);
+      return pulledAll;
+    } finally {
+      isReplenishingCentralRef.current = false;
+    }
+  };
+
   const reportCentralFailureAndCheckReplenish = (keyId: string, errorMsg: string, reportToServer = false) => {
     const isExcludedNow =
       performanceStats.isKeyExcludedForSession(keyId) ||
       performanceStats.getSessionCentralFailCount(keyId) >= 2;
-    if (!isExcludedNow) return;
 
-    excludedCentralKeyIdsRef.current.add(keyId);
+    if (isExcludedNow) {
+      excludedCentralKeyIdsRef.current.add(keyId);
+    }
+
     if (reportToServer) {
       fetch('/api/central-report-key', {
         method: 'POST',
@@ -577,91 +700,59 @@ export default function App() {
       }).catch(() => {});
     }
 
-    const excludedTotal = excludedCentralKeyIdsRef.current.size;
-    if (
-      excludedTotal - centralRefilledBaseCountRef.current >= 5 &&
-      centralPoolHasMoreRef.current &&
-      !isReplenishingCentralRef.current
-    ) {
-      replenishCentralKeysPool(5);
+    // Immediately pull a replacement key from the central active pool whenever any key fails
+    if (centralPoolHasMoreRef.current) {
+      pendingCentralReplacementKeyIdsRef.current.add(keyId);
+      drainCentralReplacements();
     }
   };
 
   const replenishCentralKeysPool = async (requestCount = 5): Promise<ApiKey[]> => {
-    if (isReplenishingCentralRef.current || !centralPoolHasMoreRef.current) return [];
+    if (!centralPoolHasMoreRef.current) return [];
     const activeNow = centralKeysRef.current.filter(
       k => k.errorCount < 2 && !excludedCentralKeyIdsRef.current.has(k.id) && !performanceStats.isKeyExcludedForSession(k.id)
     );
-    const slotsAvailable = Math.max(0, 20 - activeNow.length);
-    const toFetch = Math.min(requestCount, slotsAvailable, 5);
-    if (toFetch <= 0) return [];
+    const needed = Math.min(requestCount, Math.max(1, 20 - activeNow.length));
+    const currentSession = getUsageSessionId();
+    const { isAdmin, isEligible, headers } = await getCentralSyncRequestMeta(false);
 
+    if (isReplenishingCentralRef.current) return [];
     isReplenishingCentralRef.current = true;
-    centralRefilledBaseCountRef.current = Math.min(
-      excludedCentralKeyIdsRef.current.size,
-      centralRefilledBaseCountRef.current + 5
-    );
-
     try {
-      const currentSession = getUsageSessionId();
-      const isAdmin = userData?.role === 'admin' || userData?.role === 'superadmin' || ADMIN_EMAILS.includes(user?.email || '');
-      const hasExplicitAdminGrant = userData?.centralApiAccess === true || isAdmin;
-      const validLocalKeys = localKeysRef.current.map(k => k.key.trim()).filter(k => (k.startsWith('AIza') || k.startsWith('AQ.')) && k.length > 20);
-      const isEligible = isAdmin || hasExplicitAdminGrant || new Set(validLocalKeys).size >= 4;
-
-      let idToken = '';
-      try {
-        if (auth?.currentUser) idToken = await auth.currentUser.getIdToken(false);
-      } catch {}
-
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-
+      const excludeSet = new Set<string>([
+        ...Array.from(loadedCentralKeyIdsRef.current),
+        ...centralKeysRef.current.map(k => k.id)
+      ]);
       const res = await fetch('/api/central-keys-pool-sync', {
         method: 'POST',
         headers,
         body: JSON.stringify({
           forceRefresh: false,
-          limit: toFetch,
+          limit: needed,
           offset: 0,
-          excludeIds: Array.from(loadedCentralKeyIdsRef.current),
+          excludeIds: Array.from(excludeSet),
           localKeys: localKeysRef.current.map(k => k.key),
           isAdmin,
           hasExplicitAdminGrant: isEligible
         })
       });
-
       if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
         const data = await res.json();
         centralPoolHasMoreRef.current = Boolean(data.hasMore);
         if (data.success && Array.isArray(data.keys) && data.keys.length > 0) {
-          const newBatch: ApiKey[] = data.keys.slice(0, toFetch).map((k: any, idx: number) => ({
-            id: k.id,
-            label: k.label || `Central Node #${loadedCentralKeyIdsRef.current.size + idx + 1}`,
-            key: k.key || `central-${k.id}`,
-            errorCount: 0,
-            usage: createEmptyUsage(currentSession),
-            serverScore: typeof k.score === 'number' ? k.score : 70,
-            serverAvgLatencyMs: typeof k.avgLatencyMs === 'number' ? k.avgLatencyMs : 0,
-            serverSuccessCount: typeof k.successCount === 'number' ? k.successCount : 0,
-            serverFailCount: typeof k.failCount === 'number' ? k.failCount : 0
-          }));
-
+          const newBatch = mapServerPoolNodesToApiKeys(
+            data.keys.slice(0, needed),
+            currentSession,
+            loadedCentralKeyIdsRef.current.size
+          );
           newBatch.forEach(k => loadedCentralKeyIdsRef.current.add(k.id));
-
           setCentralKeys(prev => {
             const activePrev = prev.filter(
               k => k.errorCount < 2 && !excludedCentralKeyIdsRef.current.has(k.id) && !performanceStats.isKeyExcludedForSession(k.id)
             );
-            return [...activePrev, ...newBatch].slice(0, 20);
+            const existingIds = new Set(activePrev.map(k => k.id));
+            return [...activePrev, ...newBatch.filter(nk => !existingIds.has(nk.id))].slice(0, 20);
           });
-
-          setItems(prev => prev.map(p =>
-            p.status === 'pending'
-              ? { ...p, retryAfter: undefined, failedKeyIds: p.failedKeyIds.filter(fid => !excludedCentralKeyIdsRef.current.has(fid)) }
-              : p
-          ));
-          setStatusMsg(`Loaded ${newBatch.length} next best Central API keys into pool.`);
           setTick(t => t + 1);
           return newBatch;
         }
@@ -675,8 +766,8 @@ export default function App() {
     }
   };
 
-  // Central API Keys Pool Fetch - loads top 20 BEST keys first into RAM (never loads all at once)
-  const fetchCentralKeysPool = async (forceRefresh = false): Promise<ApiKey[]> => {
+  // Central API Keys Pool Fetch - loads top 20 BEST keys first into RAM, or rotates to new keys when rotateNew=true
+  const fetchCentralKeysPool = async (forceRefresh = false, rotateNew = false): Promise<ApiKey[]> => {
     const isAdmin = userData?.role === 'admin' || userData?.role === 'superadmin' || ADMIN_EMAILS.includes(user?.email || '');
 
     // If not admin and central mode is locked by administrator, restrict regular users from accessing
@@ -685,97 +776,165 @@ export default function App() {
       return [];
     }
 
-    // If not a forced refresh and central keys are already pulled into RAM in this session, keep best-first order
-    if (!forceRefresh && centralKeys.length > 0) {
-      return centralKeys;
+    // If not a forced refresh and central keys are already pulled into RAM in this session, keep active pool
+    if (!forceRefresh && !rotateNew && centralKeysRef.current.length > 0) {
+      return centralKeysRef.current;
     }
 
     try {
       const currentSession = getUsageSessionId();
+      const { isEligible, headers } = await getCentralSyncRequestMeta(forceRefresh);
 
-      // Reset sliding-window session state on fresh load
-      loadedCentralKeyIdsRef.current.clear();
-      excludedCentralKeyIdsRef.current.clear();
-      centralRefilledBaseCountRef.current = 0;
-      centralPoolHasMoreRef.current = true;
+      if (!rotateNew) {
+        loadedCentralKeyIdsRef.current.clear();
+        excludedCentralKeyIdsRef.current.clear();
+        pendingCentralReplacementKeyIdsRef.current.clear();
+        centralPoolHasMoreRef.current = true;
+      }
 
-      // 1. Determine eligibility
-      const hasExplicitAdminGrant = userData?.centralApiAccess === true || isAdmin;
-      const validLocalKeys = localKeys.map(k => k.key.trim()).filter(k => (k.startsWith('AIza') || k.startsWith('AQ.')) && k.length > 20);
-      const uniqueKeysCount = new Set(validLocalKeys).size;
-      const isEligible = isAdmin || hasExplicitAdminGrant || uniqueKeysCount >= 4;
+      const excludeIdsForFetch = rotateNew ? Array.from(loadedCentralKeyIdsRef.current) : [];
 
-      let idToken = '';
-      try {
-        if (auth?.currentUser) {
-           idToken = await auth.currentUser.getIdToken(forceRefresh);
-        }
-      } catch (e) {}
-      
-      // 2. Fetch ONLY first 20 best-ranked keys from backend sync endpoint
-      try {
-        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (idToken) {
-            headers['Authorization'] = `Bearer ${idToken}`;
-        }
+      const res = await fetch('/api/central-keys-pool-sync', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          forceRefresh: true,
+          limit: 20,
+          offset: 0,
+          excludeIds: excludeIdsForFetch,
+          localKeys: localKeysRef.current.map(k => k.key),
+          isAdmin,
+          hasExplicitAdminGrant: isEligible
+        })
+      });
 
-        const res = await fetch('/api/central-keys-pool-sync', {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({ 
-            forceRefresh: true,
-            limit: 20,
-            offset: 0,
-            excludeIds: [],
-            localKeys: localKeys.map(k => k.key), 
-            isAdmin,
-            hasExplicitAdminGrant: isEligible
-          })
-        });
+      if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
+        const data = await res.json();
+        if (data.success && Array.isArray(data.keys)) {
+          let pool = mapServerPoolNodesToApiKeys(
+            data.keys.slice(0, 20),
+            currentSession,
+            rotateNew ? loadedCentralKeyIdsRef.current.size : 0
+          );
 
-        if (res.ok) {
-          const contentType = res.headers.get('content-type');
-          if (contentType && contentType.includes('application/json')) {
-            const data = await res.json();
-            if (data.success && Array.isArray(data.keys)) {
-              const pool: ApiKey[] = data.keys.slice(0, 20).map((k: any, idx: number) => ({
-                id: k.id || `central-${idx}`,
-                label: k.label || `Central Node #${idx + 1}`,
-                key: k.key || `central-${k.id || idx}`,
-                errorCount: 0,
-                usage: createEmptyUsage(currentSession),
-                serverScore: typeof k.score === 'number' ? k.score : 70,
-                serverAvgLatencyMs: typeof k.avgLatencyMs === 'number' ? k.avgLatencyMs : 0,
-                serverSuccessCount: typeof k.successCount === 'number' ? k.successCount : 0,
-                serverFailCount: typeof k.failCount === 'number' ? k.failCount : 0
-              }));
-              pool.forEach(k => loadedCentralKeyIdsRef.current.add(k.id));
-              centralPoolHasMoreRef.current = Boolean(data.hasMore);
-              setCentralKeys(pool);
-              recordFirestoreRead('central_keys', 1, 'fetchCentralKeysPool:server');
-              return pool;
+          // If user clicked Refresh and we got fewer than 20 unseen keys (or 0 unseen keys because all pool keys were visited):
+          if (rotateNew && pool.length < 20) {
+            const totalAvailable = Number(data.totalAvailable || 0);
+            const currentIds = new Set(centralKeysRef.current.map(k => k.id));
+
+            if (pool.length === 0) {
+              // Cycled through entire server pool -> reset cycle and exclude current batch first if >20 keys exist
+              loadedCentralKeyIdsRef.current.clear();
+              excludedCentralKeyIdsRef.current.clear();
+              pendingCentralReplacementKeyIdsRef.current.clear();
+              centralKeysRef.current.forEach(k => performanceStats.unexcludeKey(k.id));
+
+              const wrapExcludeIds = totalAvailable > currentIds.size ? Array.from(currentIds) : [];
+              const wrapRes = await fetch('/api/central-keys-pool-sync', {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({
+                  forceRefresh: true,
+                  limit: 20,
+                  offset: 0,
+                  excludeIds: wrapExcludeIds,
+                  localKeys: localKeysRef.current.map(k => k.key),
+                  isAdmin,
+                  hasExplicitAdminGrant: isEligible
+                })
+              });
+              if (wrapRes.ok && wrapRes.headers.get('content-type')?.includes('application/json')) {
+                const wrapData = await wrapRes.json();
+                if (wrapData.success && Array.isArray(wrapData.keys)) {
+                  pool = mapServerPoolNodesToApiKeys(wrapData.keys.slice(0, 20), currentSession, 0);
+                  centralPoolHasMoreRef.current = Boolean(wrapData.hasMore);
+                }
+              }
+            } else {
+              // Got 1..19 new unseen keys -> top up remaining slots up to 20 with healthiest existing keys or fresh cycle
+              const newIds = new Set(pool.map(k => k.id));
+              const keptHealthy = centralKeysRef.current
+                .filter(k =>
+                  !newIds.has(k.id) &&
+                  k.errorCount < 2 &&
+                  !excludedCentralKeyIdsRef.current.has(k.id) &&
+                  !performanceStats.isKeyExcludedForSession(k.id)
+                )
+                .slice(0, 20 - pool.length);
+
+              if (pool.length + keptHealthy.length < 20 && totalAvailable > pool.length + keptHealthy.length) {
+                loadedCentralKeyIdsRef.current = new Set([
+                  ...pool.map(k => k.id),
+                  ...keptHealthy.map(k => k.id)
+                ]);
+                const fillRes = await fetch('/api/central-keys-pool-sync', {
+                  method: 'POST',
+                  headers,
+                  body: JSON.stringify({
+                    forceRefresh: true,
+                    limit: 20 - pool.length - keptHealthy.length,
+                    offset: 0,
+                    excludeIds: Array.from(loadedCentralKeyIdsRef.current),
+                    localKeys: localKeysRef.current.map(k => k.key),
+                    isAdmin,
+                    hasExplicitAdminGrant: isEligible
+                  })
+                });
+                if (fillRes.ok && fillRes.headers.get('content-type')?.includes('application/json')) {
+                  const fillData = await fillRes.json();
+                  if (fillData.success && Array.isArray(fillData.keys)) {
+                    const fillers = mapServerPoolNodesToApiKeys(
+                      fillData.keys,
+                      currentSession,
+                      loadedCentralKeyIdsRef.current.size
+                    );
+                    pool = [...pool, ...keptHealthy, ...fillers].slice(0, 20);
+                    centralPoolHasMoreRef.current = Boolean(fillData.hasMore);
+                  }
+                }
+              } else {
+                pool = [...pool, ...keptHealthy].slice(0, 20);
+                centralPoolHasMoreRef.current = Boolean(data.hasMore);
+              }
             }
+          } else {
+            centralPoolHasMoreRef.current = Boolean(data.hasMore);
           }
+
+          pool.forEach(k => loadedCentralKeyIdsRef.current.add(k.id));
+          excludedCentralKeyIdsRef.current.clear();
+          pendingCentralReplacementKeyIdsRef.current.clear();
+          setCentralKeys(pool);
+          setItems(prev => prev.map(p =>
+            p.status === 'pending' && p.failedKeyIds.length > 0
+              ? { ...p, failedKeyIds: [], retryAfter: undefined }
+              : p
+          ));
+          recordFirestoreRead('central_keys', 1, 'fetchCentralKeysPool:server');
+          return pool;
         }
-      } catch (serverErr) {
-        console.warn("Backend sync endpoint notice:", serverErr);
       }
 
       setCentralKeys([]);
       return [];
     } catch (e) {
       console.warn("Central keys pool sync notice:", e);
-      setCentralKeys([]);
+      return rotateNew ? centralKeysRef.current : [];
     }
-    return [];
   };
 
   const handleRefreshCentralKeys = async () => {
     try {
-      showNotification("Refreshing Central Pool", "Pulling latest Central API keys from server...", "info");
-      const pool = await fetchCentralKeysPool(true);
+      const prevIds = new Set(centralKeysRef.current.map(k => k.id));
+      showNotification("Refreshing Central Pool", "Fetching new Central API keys from server...", "info");
+      const pool = await fetchCentralKeysPool(true, centralKeysRef.current.length > 0);
       if (pool.length > 0) {
-        showNotification("Central Pool Refreshed", `Successfully loaded ${pool.length} active worker nodes.`, "success");
+        const newCount = pool.filter(k => !prevIds.has(k.id)).length;
+        if (newCount > 0) {
+          showNotification("Central Pool Refreshed", `Loaded ${newCount} new Central API key${newCount === 1 ? '' : 's'} (${pool.length} active nodes).`, "success");
+        } else {
+          showNotification("Central Pool Synced", `Refreshed ${pool.length} active worker nodes from central pool.`, "success");
+        }
       } else {
         const uniqueKeysCount = new Set(localKeys.map(k => k.key.trim()).filter(k => (k.startsWith('AIza') || k.startsWith('AQ.')) && k.length > 20)).size;
         const isAdmin = userData?.role === 'admin' || userData?.role === 'superadmin' || ADMIN_EMAILS.includes(user?.email || '');
@@ -1097,7 +1256,7 @@ export default function App() {
       if (window.confirm('Are you sure you want to manually reset usage counts, errors, cooldowns, and re-include all excluded keys?')) {
           const currentSession = getUsageSessionId();
           excludedCentralKeyIdsRef.current.clear();
-          centralRefilledBaseCountRef.current = 0;
+          pendingCentralReplacementKeyIdsRef.current.clear();
           setKeys(prev => prev.map(k => ({
               ...k,
               errorCount: 0,

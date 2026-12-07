@@ -2478,7 +2478,7 @@ export const AdminDashboard: React.FC = () => {
                     </span>
                   </div>
                   <p className="text-xs text-slate-400">
-                    Highest-scoring active keys are dispatched to users first (initial 20 keys, +5 replenished after every 5 failures, max 20 active, 2-fail auto-exclude).
+                    Highest-scoring active keys are dispatched to users first (initial 20 keys, immediate replacement pulled whenever a key fails, max 20 active, 2-fail auto-exclude).
                   </p>
                 </div>
 
